@@ -155,6 +155,8 @@ export const getUserEpisodes = async (req, res) => {
  *   limit: integer (default: 3)
  */
 export const searchEpisodes = async (req, res) => {
+  const searchStartedAt = process.hrtime.bigint();
+  const elapsedMs = () => Number(process.hrtime.bigint() - searchStartedAt) / 1e6;
   try {
     const rawUserId = req.user?.id || req.user?._id || req.body.userId;
     const userId = await resolveUserId(rawUserId);
@@ -193,14 +195,16 @@ export const searchEpisodes = async (req, res) => {
       ]);
 
       if (Array.isArray(atlasMatches) && atlasMatches.length > 0) {
+        const durationMs = Number(elapsedMs().toFixed(2));
         console.log(
-          `[EpisodeController] 🔍 Atlas $vectorSearch for user ${userId}: found ${atlasMatches.length} matches (top score: ${atlasMatches[0]?.score ?? 0})`
+          `[EpisodeController] 🔍 Atlas $vectorSearch for user ${userId}: found ${atlasMatches.length} matches in ${durationMs}ms (top score: ${atlasMatches[0]?.score ?? 0})`
         );
         return res.status(200).json({
           success: true,
           count: atlasMatches.length,
           matches: atlasMatches,
           engine: "atlas_vector_search",
+          durationMs,
         });
       }
     } catch (atlasErr) {
@@ -221,6 +225,7 @@ export const searchEpisodes = async (req, res) => {
         count: 0,
         matches: [],
         engine: "in_memory_fallback",
+        durationMs: Number(elapsedMs().toFixed(2)),
       });
     }
 
@@ -237,9 +242,10 @@ export const searchEpisodes = async (req, res) => {
     // Sort by similarity score descending
     scored.sort((a, b) => b.score - a.score);
     const topMatches = scored.slice(0, maxResults);
+    const durationMs = Number(elapsedMs().toFixed(2));
 
     console.log(
-      `[EpisodeController] 🔍 In-memory cosine search for user ${userId}: found ${topMatches.length} matches (top score: ${topMatches[0]?.score ?? 0})`
+      `[EpisodeController] 🔍 In-memory cosine search for user ${userId}: found ${topMatches.length} matches across ${userEpisodes.length} episodes in ${durationMs}ms (top score: ${topMatches[0]?.score ?? 0})`
     );
 
     return res.status(200).json({
@@ -247,6 +253,7 @@ export const searchEpisodes = async (req, res) => {
       count: topMatches.length,
       matches: topMatches,
       engine: "in_memory_fallback",
+      durationMs,
     });
   } catch (error) {
     console.error("[EpisodeController] Error searching episodes:", error);
