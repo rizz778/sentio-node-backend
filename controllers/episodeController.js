@@ -145,14 +145,69 @@ export const getUserEpisodes = async (req, res) => {
   }
 };
 
+const VALID_EVENT_TYPES = ["conflict", "milestone", "anxiety_spike", "breakthrough", "daily_stressor", "general"];
+const VALID_STATUSES = ["unresolved", "resolved", "ongoing"];
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Builds MQL filters for Atlas $vectorSearch.filter (equality/range only)
+ * and full MongoDB queries (including regex for peopleMentioned).
+ */
+function buildEpisodeFilters(userId, { startDate, endDate, eventType, person, status } = {}) {
+  const atlasFilter = { user: userId };
+  const mongoFilter = { user: userId };
+
+  const tsFilter = {};
+  if (startDate) {
+    const start = new Date(startDate);
+    if (!Number.isNaN(start.getTime())) {
+      tsFilter.$gte = start;
+    }
+  }
+  if (endDate) {
+    const endStr = String(endDate).trim();
+    const end = /^\d{4}-\d{2}-\d{2}$/.test(endStr)
+      ? new Date(`${endStr}T23:59:59.999Z`)
+      : new Date(endStr);
+    if (!Number.isNaN(end.getTime())) {
+      tsFilter.$lte = end;
+    }
+  }
+  if (Object.keys(tsFilter).length > 0) {
+    atlasFilter.timestamp = tsFilter;
+    mongoFilter.timestamp = tsFilter;
+  }
+
+  if (eventType && VALID_EVENT_TYPES.includes(eventType)) {
+    atlasFilter.eventType = eventType;
+    mongoFilter.eventType = eventType;
+  }
+
+  if (status && status !== "all" && VALID_STATUSES.includes(status)) {
+    atlasFilter.resolutionStatus = status;
+    mongoFilter.resolutionStatus = status;
+  }
+
+  let personRegex = null;
+  if (person && typeof person === "string" && person.trim()) {
+    personRegex = new RegExp(escapeRegex(person.trim()), "i");
+    mongoFilter.$or = [
+      { peopleMentioned: personRegex },
+      { eventSummary: personRegex },
+    ];
+  }
+
+  return { atlasFilter, mongoFilter, personRegex };
+}
+
 /**
  * POST /api/episodes/search
- * Searches a user's episodic memories by vector similarity against a query vector.
- * Prioritizes native MongoDB Atlas $vectorSearch; gracefully falls back to in-memory
- * cosine similarity if the Atlas Vector Search index is unavailable or running locally.
- * Request body:
- *   queryVector: Array<number> (768-dim float vector)
- *   limit: integer (default: 3)
+ * Searches a user's episodic memories using hybrid vector similarity + metadata filters
+ * (date range, eventType, person, resolutionStatus, minScore).
+ * Supports pure metadata/date-range queries when queryVector is omitted.
  */
 export const searchEpisodes = async (req, res) => {
   const searchStartedAt = process.hrtime.bigint();
@@ -165,25 +220,69 @@ export const searchEpisodes = async (req, res) => {
       return res.status(401).json({ success: false, message: "Valid user identity is required" });
     }
 
-    const { queryVector, limit = 3 } = req.body;
+    const {
+      queryVector,
+      limit = 3,
+      startDate,
+      endDate,
+      eventType,
+      person,
+      status,
+      minScore = 0,
+    } = req.body;
     const maxResults = Math.min(Math.max(1, parseInt(limit, 10) || 3), 10);
+    const hasVector = Array.isArray(queryVector) && queryVector.length > 0;
+    const hasFilters = Boolean(startDate || endDate || eventType || person || (status && status !== "all"));
+    const numericMinScore = typeof minScore === "number" ? minScore : parseFloat(minScore) || 0;
 
-    if (!Array.isArray(queryVector) || queryVector.length === 0) {
-      return res.status(400).json({ success: false, message: "queryVector array is required" });
+    if (!hasVector && !hasFilters) {
+      return res.status(400).json({
+        success: false,
+        message: "Provide queryVector or at least one metadata filter (startDate, endDate, eventType, person, status)",
+      });
     }
-    
+
+    const { atlasFilter, mongoFilter, personRegex } = buildEpisodeFilters(userId, {
+      startDate,
+      endDate,
+      eventType,
+      person,
+      status,
+    });
+
+    // 0. Pure metadata / date-range lookup when no semantic query vector was sent
+    if (!hasVector) {
+      const matches = await Episode.find(mongoFilter)
+        .select("-embedding")
+        .sort({ timestamp: -1 })
+        .limit(maxResults)
+        .lean();
+
+      const durationMs = Number(elapsedMs().toFixed(2));
+      console.log(
+        `[EpisodeController] 📅 Metadata search for user ${userId}: found ${matches.length} matches in ${durationMs}ms`
+      );
+      return res.status(200).json({
+        success: true,
+        count: matches.length,
+        matches,
+        engine: "metadata_filter",
+        durationMs,
+      });
+    }
 
     // 1. Try native MongoDB Atlas $vectorSearch aggregation stage first
     try {
-      const atlasMatches = await Episode.aggregate([
+      const candidateLimit = personRegex || numericMinScore > 0 ? Math.max(maxResults * 4, 20) : maxResults;
+      const pipeline = [
         {
           $vectorSearch: {
             index: "episode_vector_index",
             path: "embedding",
             queryVector: queryVector,
-            numCandidates: Math.max(50, maxResults * 10),
-            limit: maxResults,
-            filter: { user: userId },
+            numCandidates: Math.max(50, candidateLimit * 5),
+            limit: candidateLimit,
+            filter: atlasFilter,
           },
         },
         {
@@ -192,7 +291,24 @@ export const searchEpisodes = async (req, res) => {
             score: { $meta: "vectorSearchScore" },
           },
         },
-      ]);
+      ];
+
+      if (personRegex) {
+        pipeline.push({
+          $match: {
+            $or: [
+              { peopleMentioned: personRegex },
+              { eventSummary: personRegex },
+            ],
+          },
+        });
+      }
+      if (numericMinScore > 0) {
+        pipeline.push({ $match: { score: { $gte: numericMinScore } } });
+      }
+      pipeline.push({ $limit: maxResults });
+
+      const atlasMatches = await Episode.aggregate(pipeline);
 
       if (Array.isArray(atlasMatches) && atlasMatches.length > 0) {
         const durationMs = Number(elapsedMs().toFixed(2));
@@ -213,9 +329,9 @@ export const searchEpisodes = async (req, res) => {
       );
     }
 
-    // 2. Fallback: Query user's episodes and compute cosine similarity in-memory
+    // 2. Fallback: Query user's filtered episodes and compute cosine similarity in-memory
     const userEpisodes = await Episode.find({
-      user: userId,
+      ...mongoFilter,
       "embedding.0": { $exists: true },
     }).lean();
 
@@ -229,8 +345,8 @@ export const searchEpisodes = async (req, res) => {
       });
     }
 
-    // Compute cosine similarity score for each episode
-    const scored = userEpisodes.map((ep) => {
+    // Compute cosine similarity score for each matching episode
+    let scored = userEpisodes.map((ep) => {
       const score = cosineSimilarity(queryVector, ep.embedding);
       const { embedding, ...cleaned } = ep;
       return {
@@ -238,6 +354,10 @@ export const searchEpisodes = async (req, res) => {
         score: Number(score.toFixed(4)),
       };
     });
+
+    if (numericMinScore > 0) {
+      scored = scored.filter((ep) => ep.score >= numericMinScore);
+    }
 
     // Sort by similarity score descending
     scored.sort((a, b) => b.score - a.score);
