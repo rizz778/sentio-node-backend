@@ -124,7 +124,9 @@ export const getUserEpisodes = async (req, res) => {
     const maxLimit = Math.min(Math.max(1, parseInt(limit, 10) || 5), 50);
 
     const query = { user: userId };
-    if (status && status !== "all" && ["unresolved", "resolved", "ongoing"].includes(status)) {
+    if (status === "open") {
+      query.resolutionStatus = { $in: ["unresolved", "ongoing"] };
+    } else if (status && status !== "all" && ["unresolved", "resolved", "ongoing"].includes(status)) {
       query.resolutionStatus = status;
     }
 
@@ -400,7 +402,7 @@ export const updateEpisode = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid episode ID format" });
     }
 
-    const { resolutionStatus, copingAttempted } = req.body;
+    const { resolutionStatus, copingAttempted, eventSummary, embedding } = req.body;
     const updateData = {};
 
     if (resolutionStatus !== undefined) {
@@ -417,10 +419,18 @@ export const updateEpisode = async (req, res) => {
       updateData.copingAttempted = copingAttempted.trim();
     }
 
+    if (eventSummary !== undefined && typeof eventSummary === "string" && eventSummary.trim()) {
+      updateData.eventSummary = eventSummary.trim().slice(0, 1000);
+    }
+
+    if (Array.isArray(embedding) && embedding.length > 0) {
+      updateData.embedding = embedding;
+    }
+
     if (Object.keys(updateData).length === 0) {
       return res.status(400).json({
         success: false,
-        message: "No valid fields provided to update (allowed: resolutionStatus, copingAttempted)",
+        message: "No valid fields provided to update (allowed: resolutionStatus, copingAttempted, eventSummary, embedding)",
       });
     }
 
