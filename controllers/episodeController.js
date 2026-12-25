@@ -149,6 +149,31 @@ export const getUserEpisodes = async (req, res) => {
 
 const VALID_EVENT_TYPES = ["conflict", "milestone", "anxiety_spike", "breakthrough", "daily_stressor", "general"];
 const VALID_STATUSES = ["unresolved", "resolved", "ongoing"];
+const VECTOR_INDEX_NAME = "episode_vector_index";
+const ATLAS_SYNC_GRACE_MS = 15000;
+
+let cachedVectorIndexState = { ready: null, checkedAt: 0 };
+
+/**
+ * Checks (and briefly caches) whether Atlas Search index `episode_vector_index` is queryable.
+ */
+async function isAtlasVectorIndexReady() {
+  const now = Date.now();
+  const ttl = cachedVectorIndexState.ready ? 60000 : 10000;
+  if (cachedVectorIndexState.ready !== null && now - cachedVectorIndexState.checkedAt < ttl) {
+    return cachedVectorIndexState.ready;
+  }
+  try {
+    const indexes = await Episode.collection.listSearchIndexes(VECTOR_INDEX_NAME).toArray();
+    const match = indexes.find((idx) => idx.name === VECTOR_INDEX_NAME);
+    const ready = Boolean(match && (match.queryable === true || match.status === "READY"));
+    cachedVectorIndexState = { ready, checkedAt: now };
+    return ready;
+  } catch (_) {
+    cachedVectorIndexState = { ready: false, checkedAt: now };
+    return false;
+  }
+}
 
 function escapeRegex(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -273,62 +298,100 @@ export const searchEpisodes = async (req, res) => {
       });
     }
 
-    // 1. Try native MongoDB Atlas $vectorSearch aggregation stage first
-    try {
-      const candidateLimit = personRegex || numericMinScore > 0 ? Math.max(maxResults * 4, 20) : maxResults;
-      const pipeline = [
-        {
-          $vectorSearch: {
-            index: "episode_vector_index",
-            path: "embedding",
-            queryVector: queryVector,
-            numCandidates: Math.max(50, candidateLimit * 5),
-            limit: candidateLimit,
-            filter: atlasFilter,
+    // 1. Try native MongoDB Atlas $vectorSearch aggregation stage when index is queryable
+    const atlasReady = await isAtlasVectorIndexReady();
+    if (atlasReady) {
+      try {
+        const candidateLimit = personRegex || numericMinScore > 0 ? Math.max(maxResults * 4, 20) : maxResults;
+        const pipeline = [
+          {
+            $vectorSearch: {
+              index: VECTOR_INDEX_NAME,
+              path: "embedding",
+              queryVector: queryVector,
+              numCandidates: Math.max(50, candidateLimit * 5),
+              limit: candidateLimit,
+              filter: atlasFilter,
+            },
           },
-        },
-        {
-          $project: {
-            embedding: 0,
-            score: { $meta: "vectorSearchScore" },
+          {
+            $project: {
+              embedding: 0,
+              _vsScore: { $meta: "vectorSearchScore" },
+            },
           },
-        },
-      ];
+          {
+            // Normalize Atlas cosine score [0, 1] back to raw cosine [-1, 1] to match fallback minScore
+            $addFields: {
+              score: { $round: [{ $subtract: [{ $multiply: ["$_vsScore", 2] }, 1] }, 4] },
+            },
+          },
+          {
+            $project: {
+              _vsScore: 0,
+            },
+          },
+        ];
 
-      if (personRegex) {
-        pipeline.push({
-          $match: {
-            $or: [
-              { peopleMentioned: personRegex },
-              { eventSummary: personRegex },
-            ],
-          },
+        if (personRegex) {
+          pipeline.push({
+            $match: {
+              $or: [
+                { peopleMentioned: personRegex },
+                { eventSummary: personRegex },
+              ],
+            },
+          });
+        }
+        if (numericMinScore > 0) {
+          pipeline.push({ $match: { score: { $gte: numericMinScore } } });
+        }
+        pipeline.push({ $limit: maxResults });
+
+        const atlasMatches = await Episode.aggregate(pipeline);
+
+        if (Array.isArray(atlasMatches) && atlasMatches.length > 0) {
+          const durationMs = Number(elapsedMs().toFixed(2));
+          console.log(
+            `[EpisodeController] 🔍 Atlas $vectorSearch for user ${userId}: found ${atlasMatches.length} matches in ${durationMs}ms (top score: ${atlasMatches[0]?.score ?? 0})`
+          );
+          return res.status(200).json({
+            success: true,
+            count: atlasMatches.length,
+            matches: atlasMatches,
+            engine: "atlas_vector_search",
+            durationMs,
+          });
+        }
+
+        // Atlas returned 0 matches: only fall back to MongoDB scan if new docs were just written
+        // (Atlas mongot sync lag); otherwise treat 0 matches as authoritative.
+        const hasFreshDocs = await Episode.exists({
+          user: userId,
+          "embedding.0": { $exists: true },
+          createdAt: { $gte: new Date(Date.now() - ATLAS_SYNC_GRACE_MS) },
         });
-      }
-      if (numericMinScore > 0) {
-        pipeline.push({ $match: { score: { $gte: numericMinScore } } });
-      }
-      pipeline.push({ $limit: maxResults });
-
-      const atlasMatches = await Episode.aggregate(pipeline);
-
-      if (Array.isArray(atlasMatches) && atlasMatches.length > 0) {
-        const durationMs = Number(elapsedMs().toFixed(2));
+        if (!hasFreshDocs) {
+          const durationMs = Number(elapsedMs().toFixed(2));
+          console.log(
+            `[EpisodeController] 🔍 Atlas $vectorSearch for user ${userId}: found 0 matches in ${durationMs}ms`
+          );
+          return res.status(200).json({
+            success: true,
+            count: 0,
+            matches: [],
+            engine: "atlas_vector_search",
+            durationMs,
+          });
+        }
         console.log(
-          `[EpisodeController] 🔍 Atlas $vectorSearch for user ${userId}: found ${atlasMatches.length} matches in ${durationMs}ms (top score: ${atlasMatches[0]?.score ?? 0})`
+          `[EpisodeController] ⏳ Atlas $vectorSearch returned 0 matches while recent docs are syncing; using fallback.`
         );
-        return res.status(200).json({
-          success: true,
-          count: atlasMatches.length,
-          matches: atlasMatches,
-          engine: "atlas_vector_search",
-          durationMs,
-        });
+      } catch (atlasErr) {
+        console.warn(
+          `[EpisodeController] Atlas $vectorSearch unavailable (${atlasErr.message}). Falling back to in-memory cosine similarity.`
+        );
       }
-    } catch (atlasErr) {
-      console.warn(
-        `[EpisodeController] Atlas $vectorSearch unavailable (${atlasErr.message}). Falling back to in-memory cosine similarity.`
-      );
     }
 
     // 2. Fallback: Query user's filtered episodes and compute cosine similarity in-memory
