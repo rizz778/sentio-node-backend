@@ -242,12 +242,15 @@ export const addMessage = async (req, res) => {
       timestamp: timestamp ? new Date(timestamp) : new Date(),
     };
 
-    if (emotion) {
-      messageData.emotion = emotion;
+    if (emotion && typeof emotion === 'string') {
+      const normalizedEmotion = emotion.toLowerCase().trim();
+      const allowedEmotions = ["happy", "sad", "angry", "fear", "anxious", "surprise", "disgust", "neutral", "unknown"];
+      messageData.emotion = allowedEmotions.includes(normalizedEmotion) ? normalizedEmotion : "unknown";
     }
 
-    if (typeof distressScore === 'number' && distressScore >= 0 && distressScore <= 10) {
-      messageData.distressScore = distressScore;
+    const numericDistress = typeof distressScore === 'number' ? distressScore : Number(distressScore);
+    if (Number.isFinite(numericDistress) && numericDistress >= 0 && numericDistress <= 10) {
+      messageData.distressScore = numericDistress;
     }
 
     // Persist to MongoDB

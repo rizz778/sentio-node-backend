@@ -211,41 +211,26 @@ export const getUserEmotionAnalytics = async (req, res) => {
 
     const userSessions = await Chat.find({ user: userId }).lean();
 
+    const baseEmotionMap = () => ({
+      happy: 0,
+      sad: 0,
+      angry: 0,
+      fear: 0,
+      anxious: 0,
+      surprise: 0,
+      disgust: 0,
+      neutral: 0,
+      unknown: 0,
+    });
+
     const emptyAnalytics = {
       totalSessions: 0,
       totalUserMessages: 0,
       averageDistressScore: 0,
       dominantEmotion: 'neutral',
-      emotionCounts: {
-        happy: 0,
-        sad: 0,
-        angry: 0,
-        fear: 0,
-        surprise: 0,
-        disgust: 0,
-        neutral: 0,
-        unknown: 0,
-      },
-      emotionDistribution: {
-        happy: 0,
-        sad: 0,
-        angry: 0,
-        fear: 0,
-        surprise: 0,
-        disgust: 0,
-        neutral: 0,
-        unknown: 0,
-      },
-      emotionPercentages: {
-        happy: 0,
-        sad: 0,
-        angry: 0,
-        fear: 0,
-        surprise: 0,
-        disgust: 0,
-        neutral: 0,
-        unknown: 0,
-      },
+      emotionCounts: baseEmotionMap(),
+      emotionDistribution: baseEmotionMap(),
+      emotionPercentages: baseEmotionMap(),
       sessionsByDistress: { high: [], medium: [], low: [] },
       sessionAnalytics: [],
       distressTrend: [],
@@ -261,17 +246,9 @@ export const getUserEmotionAnalytics = async (req, res) => {
     }
 
     let totalDistressScore = 0;
+    let totalScoredDistressMessages = 0;
     let totalUserMessages = 0;
-    const emotionCounts = {
-      happy: 0,
-      sad: 0,
-      angry: 0,
-      fear: 0,
-      surprise: 0,
-      disgust: 0,
-      neutral: 0,
-      unknown: 0,
-    };
+    const emotionCounts = baseEmotionMap();
 
     const distressTrend = [];
     const emotionTrend = [];
@@ -279,27 +256,35 @@ export const getUserEmotionAnalytics = async (req, res) => {
     const sessionAnalytics = [];
 
     for (const session of userSessions) {
-      const userMessages = (session.messages || []).filter((msg) => msg.sender === 'user');
+      const userMessages = (session.messages || []).filter((msg) => {
+        const s = String(msg.sender || '').toLowerCase();
+        return s === 'user' || s === 'client';
+      });
       let sessionDistressSum = 0;
       let sessionDistressCount = 0;
 
       for (const message of userMessages) {
         totalUserMessages++;
 
-        if (message.emotion) {
-          const em = message.emotion.toLowerCase();
+        const em = (message.emotion || 'unknown').toLowerCase().trim();
+        const isScoredMessage = em !== 'unknown' || (typeof message.distressScore === 'number' && message.distressScore > 0);
+
+        if (em) {
           emotionCounts[em] = (emotionCounts[em] || 0) + 1;
 
-          emotionTrend.push({
-            timestamp: message.timestamp,
-            emotion: em,
-            sessionId: session._id,
-            sessionName: session.sessionName || "Chat Session",
-          });
+          if (em !== 'unknown') {
+            emotionTrend.push({
+              timestamp: message.timestamp,
+              emotion: em,
+              sessionId: session._id,
+              sessionName: session.sessionName || "Chat Session",
+            });
+          }
         }
 
-        if (typeof message.distressScore === 'number') {
+        if (typeof message.distressScore === 'number' && isScoredMessage) {
           totalDistressScore += message.distressScore;
+          totalScoredDistressMessages++;
           sessionDistressSum += message.distressScore;
           sessionDistressCount++;
 
@@ -336,19 +321,37 @@ export const getUserEmotionAnalytics = async (req, res) => {
       }
     }
 
-    const totalEmotions = Object.values(emotionCounts).reduce((a, b) => a + b, 0);
+    // Sort timelines chronologically ascending for accurate area/bar/scatter plots
+    distressTrend.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+    emotionTrend.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
+    const knownEmotionTotal = Object.entries(emotionCounts)
+      .filter(([em]) => em !== 'unknown')
+      .reduce((a, [, v]) => a + v, 0);
+
     const emotionPercentages = {};
     for (const [k, v] of Object.entries(emotionCounts)) {
-      emotionPercentages[k] = totalEmotions > 0 ? Math.round((v / totalEmotions) * 100) : 0;
+      if (k === 'unknown') {
+        emotionPercentages[k] = 0;
+      } else {
+        emotionPercentages[k] = knownEmotionTotal > 0 ? Math.round((v / knownEmotionTotal) * 100) : 0;
+      }
     }
 
     const averageDistressScore =
-      totalUserMessages > 0 ? Number((totalDistressScore / totalUserMessages).toFixed(2)) : 0;
+      totalScoredDistressMessages > 0
+        ? Number((totalDistressScore / totalScoredDistressMessages).toFixed(2))
+        : 0;
 
-    const dominantEmotion =
-      Object.entries(emotionCounts)
-        .filter(([em]) => em !== 'unknown')
-        .sort((a, b) => b[1] - a[1])[0]?.[0] || 'neutral';
+    // Pick dominant emotion: prefer non-neutral emotions when present, falling back to neutral if only neutral or zero
+    const nonUnknownEmotions = Object.entries(emotionCounts).filter(([em, count]) => em !== 'unknown' && count > 0);
+    const nonNeutralEmotions = nonUnknownEmotions.filter(([em]) => em !== 'neutral');
+    let dominantEmotion = 'neutral';
+    if (nonNeutralEmotions.length > 0) {
+      dominantEmotion = nonNeutralEmotions.sort((a, b) => b[1] - a[1])[0][0];
+    } else if (nonUnknownEmotions.length > 0) {
+      dominantEmotion = nonUnknownEmotions.sort((a, b) => b[1] - a[1])[0][0];
+    }
 
     const payload = {
       totalSessions: userSessions.length,
