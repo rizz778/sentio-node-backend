@@ -11,6 +11,7 @@ import authRouter from './routes/authRouter.js';
 import chatRouter from './routes/chatRouter.js';
 import profileRouter from './routes/profileRouter.js';
 import episodeRouter from './routes/episodeRouter.js';
+import { createHealthRouter } from './routes/healthRouter.js';
 
 // Load environment variables and initialize global OpenTelemetry before app wiring
 dotenv.config();
@@ -32,14 +33,10 @@ app.use(requestLogger);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Health check endpoint
-app.get('/health', (req, res) => {
-  res.status(200).json({
-    status: 'healthy',
-    service: 'sentio-node-backend',
-    mongodb: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
-  });
-});
+let isDraining = false;
+
+// Liveness (/health) & Deep Dependency Readiness (/ready)
+app.use('/', createHealthRouter({ isDraining: () => isDraining }));
 
 app.get('/', (req, res) => {
   res.status(200).json({
@@ -57,23 +54,24 @@ app.use('/api/episodes', episodeRouter);
 // Global Error Handler
 app.use(errorHandler);
 
-// Start Server (Port 5000 for Node backend; Gateway runs on 4000, FastAPI on 8000)
+// Start HTTP server immediately so /health is live and /ready reports 503 until MongoDB is ready
 const PORT = process.env.PORT || 5000;
+const server = app.listen(PORT, () => {
+  console.log(`🚀 Node Backend running on PORT ${PORT}`);
+});
 
 mongoose.connection.once('open', () => {
   console.log('[MongoDB] Connected successfully');
-  const server = app.listen(PORT, () => {
-    console.log(`🚀 Node Backend running on PORT ${PORT}`);
-  });
-
-  const gracefulShutdown = async () => {
-    server.close(async () => {
-      await shutdownTracing();
-      process.exit(0);
-    });
-  };
-  process.on('SIGTERM', gracefulShutdown);
-  process.on('SIGINT', gracefulShutdown);
 });
+
+const gracefulShutdown = async () => {
+  isDraining = true;
+  server.close(async () => {
+    await shutdownTracing();
+    process.exit(0);
+  });
+};
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
 
 export default app;

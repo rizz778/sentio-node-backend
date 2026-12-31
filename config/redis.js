@@ -108,5 +108,36 @@ export async function delCachePattern(pattern) {
   }
 }
 
+export async function pingRedis(timeoutMs = 500) {
+  const start = performance.now();
+  if (!redisClient || !isConnected) {
+    return {
+      status: 'degraded',
+      mode: 'in_memory_fallback',
+      latencyMs: Number((performance.now() - start).toFixed(2)),
+      error: 'Redis client not connected',
+    };
+  }
+  try {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Redis PING timeout (${timeoutMs}ms)`)), timeoutMs);
+    });
+    const pong = await Promise.race([redisClient.ping(), timeoutPromise]).finally(() => clearTimeout(timer));
+    return {
+      status: pong === 'PONG' ? 'ok' : 'degraded',
+      mode: pong === 'PONG' ? 'redis' : 'in_memory_fallback',
+      latencyMs: Number((performance.now() - start).toFixed(2)),
+    };
+  } catch (err) {
+    return {
+      status: 'degraded',
+      mode: 'in_memory_fallback',
+      latencyMs: Number((performance.now() - start).toFixed(2)),
+      error: err.message,
+    };
+  }
+}
+
 export { redisClient };
 export default redisClient;

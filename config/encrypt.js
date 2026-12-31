@@ -20,12 +20,24 @@ if (!ENCRYPTION_KEY) {
 const getValidEncryptionKey = () => {
   const key = ENCRYPTION_KEY || "f3f091aff0f112d38f0336ca50e094fc215e11fea3264a71cc6168a2f0701b43";
   const keyBuffer = Buffer.from(key, ENCODING);
-  
+
   if (keyBuffer.length !== 32) {
     throw new Error('Invalid encryption key length. Must be 32 bytes (64 hex characters).');
   }
-  
+
   return keyBuffer;
+};
+
+export const getEncryptionStatus = () => {
+  const hasCustomKey = Boolean(ENCRYPTION_KEY);
+  const valid = Buffer.isBuffer(encryptionKeyBuffer) && encryptionKeyBuffer.length === 32;
+  if (!valid) {
+    return { status: 'error', customKeyConfigured: hasCustomKey };
+  }
+  if (!hasCustomKey && process.env.NODE_ENV === 'production') {
+    return { status: 'degraded', customKeyConfigured: false, note: 'Using fallback key in production' };
+  }
+  return { status: 'ok', customKeyConfigured: hasCustomKey };
 };
 
 // Validate key on module load
@@ -47,21 +59,21 @@ export const encryptMessage = (text) => {
   if (typeof text !== 'string') {
     throw new TypeError('Encryption requires a string input');
   }
-  
+
   try {
     // Generate a random initialization vector
     const iv = crypto.randomBytes(IV_LENGTH);
-    
+
     // Create cipher using AES-256-GCM
     const cipher = crypto.createCipheriv(ALGORITHM, encryptionKeyBuffer, iv);
-    
+
     // Encrypt the text
     let encrypted = cipher.update(text, 'utf8', ENCODING);
     encrypted += cipher.final(ENCODING);
-    
+
     // Get authentication tag
     const authTag = cipher.getAuthTag().toString(ENCODING);
-    
+
     // Return all components needed for decryption
     return {
       text: encrypted,  // Renamed to match the property name in your schema
@@ -87,43 +99,43 @@ export const decryptMessage = (encryptedText, iv, authTag) => {
   if (!encryptedText || !iv || !authTag) {
     throw new Error('Missing required decryption parameters');
   }
-  
+
   try {
     // Convert hex strings to buffers
     const ivBuffer = Buffer.from(iv, ENCODING);
     const authTagBuffer = Buffer.from(authTag, ENCODING);
-    
+
     // Validate input formats
     if (ivBuffer.length !== IV_LENGTH) {
       throw new Error('Invalid IV length');
     }
-    
+
     if (authTagBuffer.length !== AUTH_TAG_LENGTH) {
       throw new Error('Invalid authentication tag length');
     }
-    
+
     // Create decipher
     const decipher = crypto.createDecipheriv(
       ALGORITHM,
       encryptionKeyBuffer,
       ivBuffer
     );
-    
+
     // Set authentication tag
     decipher.setAuthTag(authTagBuffer);
-    
+
     // Decrypt the data
     let decrypted = decipher.update(encryptedText, ENCODING, 'utf8');
     decrypted += decipher.final('utf8');
-    
+
     return decrypted;
   } catch (error) {
     // Don't expose detailed error messages in production
-    if (error.message.includes('Unsupported state') || 
-        error.message.includes('Authentication failed')) {
+    if (error.message.includes('Unsupported state') ||
+      error.message.includes('Authentication failed')) {
       throw new Error('Message authentication failed - data may be tampered with');
     }
-    
+
     console.error('Decryption error:', error);
     throw new Error(`Failed to decrypt message: ${process.env.NODE_ENV === 'development' ? error.message : 'Internal error'}`);
   }

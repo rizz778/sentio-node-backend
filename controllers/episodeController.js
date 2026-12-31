@@ -157,7 +157,7 @@ let cachedVectorIndexState = { ready: null, checkedAt: 0 };
 /**
  * Checks (and briefly caches) whether Atlas Search index `episode_vector_index` is queryable.
  */
-async function isAtlasVectorIndexReady() {
+export async function isAtlasVectorIndexReady() {
   const now = Date.now();
   const ttl = cachedVectorIndexState.ready ? 60000 : 10000;
   if (cachedVectorIndexState.ready !== null && now - cachedVectorIndexState.checkedAt < ttl) {
