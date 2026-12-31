@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createReadinessHandler } from '../routes/healthRouter.js';
+import { recordReadinessTelemetry } from '../tracing.js';
 
 function createMockRes() {
   const res = {
@@ -109,4 +110,24 @@ test('caches readiness probe results within cacheTtlMs and bypasses with ?fresh=
   const res3 = createMockRes();
   await handler({ query: { fresh: 'true' } }, res3);
   assert.equal(mongoCalls, 2);
+});
+
+test('invokes telemetry callback safely even when OTel export is disabled', async () => {
+  const snapshots = [];
+  const handler = createReadinessHandler({
+    checkMongo: async () => ({ status: 'ok', readyState: 1, latencyMs: 2.2 }),
+    checkRedis: async () => ({ status: 'degraded', mode: 'in_memory_fallback', latencyMs: 0.5 }),
+    checkVectorIndex: async () => ({ status: 'ok', engine: 'atlas_vector_search', latencyMs: 3.1 }),
+    checkEncryption: () => ({ status: 'ok', customKeyConfigured: true }),
+    onEvaluated: (snapshot) => {
+      snapshots.push(snapshot);
+      recordReadinessTelemetry(snapshot);
+    },
+    cacheTtlMs: 0,
+  });
+
+  const res = createMockRes();
+  await handler({ query: {} }, res);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].status, 'degraded');
 });

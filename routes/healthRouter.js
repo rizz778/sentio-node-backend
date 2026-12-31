@@ -15,35 +15,38 @@ function withTimeout(promise, ms, label) {
 }
 
 /**
- * Builds the Node.js readiness probe handler with injectable dependencies for unit testing.
- * Hard dependencies (503 on failure): draining flag, mongodb ping, encryption key buffer.
- * Soft dependencies (200 degraded on failure): redis, episode_vector_index.
+ * Builds a reusable readiness evaluator shared by GET /ready and the background OTel monitor.
  */
-export function createReadinessHandler({
+export function createReadinessEvaluator({
   checkMongo,
   checkRedis,
   checkVectorIndex,
   checkEncryption,
   isDraining = () => false,
+  onEvaluated = null,
   cacheTtlMs = 3000,
 } = {}) {
   let cachedResult = null;
   let cachedAt = 0;
 
-  return async (req, res) => {
+  return async ({ fresh = false } = {}) => {
     if (isDraining()) {
-      return res.status(503).json({
-        status: 'draining',
-        service: 'sentio-node-backend',
-        timestamp: new Date().toISOString(),
-        checks: { draining: { status: 'fail', reason: 'Graceful shutdown in progress' } },
-      });
+      const drainingResult = {
+        httpStatus: 503,
+        body: {
+          status: 'draining',
+          service: 'sentio-node-backend',
+          timestamp: new Date().toISOString(),
+          checks: { draining: { status: 'fail', reason: 'Graceful shutdown in progress' } },
+        },
+      };
+      onEvaluated?.(drainingResult.body);
+      return drainingResult;
     }
 
-    const skipCache = req.query?.fresh === 'true';
     const now = Date.now();
-    if (!skipCache && cachedResult && now - cachedAt < cacheTtlMs) {
-      return res.status(cachedResult.httpStatus).json(cachedResult.body);
+    if (!fresh && cachedResult && now - cachedAt < cacheTtlMs) {
+      return cachedResult;
     }
 
     const mongoFn =
@@ -131,13 +134,26 @@ export function createReadinessHandler({
 
     cachedResult = { httpStatus, body };
     cachedAt = Date.now();
+    onEvaluated?.(body);
 
-    return res.status(httpStatus).json(body);
+    return cachedResult;
   };
 }
 
-export function createHealthRouter({ isDraining = () => false } = {}) {
+/**
+ * Express handler wrapper around createReadinessEvaluator (preserves existing signature for tests).
+ */
+export function createReadinessHandler(opts = {}) {
+  const evaluate = createReadinessEvaluator(opts);
+  return async (req, res) => {
+    const result = await evaluate({ fresh: req.query?.fresh === 'true' });
+    return res.status(result.httpStatus).json(result.body);
+  };
+}
+
+export function createHealthRouter({ isDraining = () => false, onEvaluated = null, evaluateReadiness = null } = {}) {
   const router = express.Router();
+  const evaluator = evaluateReadiness || createReadinessEvaluator({ isDraining, onEvaluated });
 
   // Lightweight liveness probe: confirms the Express process is alive
   router.get('/health', (req, res) => {
@@ -150,8 +166,10 @@ export function createHealthRouter({ isDraining = () => false } = {}) {
   });
 
   // Deep readiness probe: gates on MongoDB + encryption, flags Redis/vector fallback as degraded
-  router.get('/ready', createReadinessHandler({ isDraining }));
+  router.get('/ready', async (req, res) => {
+    const result = await evaluator({ fresh: req.query?.fresh === 'true' });
+    return res.status(result.httpStatus).json(result.body);
+  });
 
   return router;
 }
-

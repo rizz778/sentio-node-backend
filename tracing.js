@@ -1,6 +1,12 @@
 import { observabilityConfig } from './config/observability.js';
 
 let sdkInstance = null;
+let apiMod = null;
+let readinessStateGauge = null;
+let dependencyUpGauge = null;
+let dependencyLatencyHist = null;
+let redisFallbackGauge = null;
+let readinessChecksCounter = null;
 
 function parseOtlpHeaders(rawHeaders) {
   const headers = {};
@@ -32,6 +38,7 @@ export async function initTracing() {
 
   try {
     const [
+      apiLoaded,
       { NodeSDK },
       { getNodeAutoInstrumentations },
       { OTLPTraceExporter },
@@ -41,6 +48,7 @@ export async function initTracing() {
       logsMod,
       otlpLogsMod,
     ] = await Promise.all([
+      import('@opentelemetry/api').catch(() => null),
       import('@opentelemetry/sdk-node'),
       import('@opentelemetry/auto-instrumentations-node'),
       import('@opentelemetry/exporter-trace-otlp-http'),
@@ -50,6 +58,7 @@ export async function initTracing() {
       import('@opentelemetry/sdk-logs').catch(() => null),
       import('@opentelemetry/exporter-logs-otlp-http').catch(() => null),
     ]);
+    apiMod = apiLoaded;
 
     const resourceAttrs = {
       'service.name': observabilityConfig.serviceName,
@@ -95,6 +104,27 @@ export async function initTracing() {
 
     sdkInstance = new NodeSDK(sdkConfig);
     sdkInstance.start();
+
+    if (apiMod?.metrics) {
+      const meter = apiMod.metrics.getMeter('sentio.node_backend');
+      readinessStateGauge = meter.createGauge('sentio.readiness.state', {
+        description: 'Service readiness state (2=ready, 1=degraded, 0=not_ready/draining)',
+      });
+      dependencyUpGauge = meter.createGauge('sentio.dependency.up', {
+        description: 'Dependency availability (1=ok, 0=degraded or failed)',
+      });
+      dependencyLatencyHist = meter.createHistogram('sentio.dependency.latency_ms', {
+        unit: 'ms',
+        description: 'Dependency readiness check latency in ms',
+      });
+      redisFallbackGauge = meter.createGauge('sentio.redis.fallback_active', {
+        description: '1 when service fell back to in-memory cache because Redis is unavailable',
+      });
+      readinessChecksCounter = meter.createCounter('sentio.readiness.checks.total', {
+        description: 'Total readiness probe evaluations by outcome status',
+      });
+    }
+
     console.log(
       `[OTel] Global OTLP export active (service=${observabilityConfig.serviceName}, env=${observabilityConfig.env})`
     );
@@ -103,6 +133,45 @@ export async function initTracing() {
     console.warn('[OTel] Initialization skipped:', err.message);
     return false;
   }
+}
+
+export function recordReadinessTelemetry(snapshot) {
+  if (!snapshot) return;
+  try {
+    const svc = snapshot.service || observabilityConfig.serviceName;
+    const statusMap = { ready: 2, degraded: 1, not_ready: 0, draining: 0 };
+    const stateVal = statusMap[snapshot.status] ?? 0;
+
+    if (readinessStateGauge) {
+      readinessStateGauge.record(stateVal, { service: svc });
+    }
+    if (readinessChecksCounter) {
+      readinessChecksCounter.add(1, { service: svc, status: snapshot.status || 'unknown' });
+    }
+
+    const checks = snapshot.checks || {};
+    for (const [dep, info] of Object.entries(checks)) {
+      if (!info || typeof info !== 'object') continue;
+      if (dependencyUpGauge) {
+        dependencyUpGauge.record(info.status === 'ok' ? 1 : 0, {
+          service: svc,
+          dependency: dep,
+        });
+      }
+      if (dependencyLatencyHist && typeof info.latencyMs === 'number' && Number.isFinite(info.latencyMs)) {
+        dependencyLatencyHist.record(info.latencyMs, {
+          service: svc,
+          dependency: dep,
+        });
+      }
+    }
+
+    if (redisFallbackGauge && checks.redis) {
+      redisFallbackGauge.record(checks.redis.mode === 'in_memory_fallback' ? 1 : 0, {
+        service: svc,
+      });
+    }
+  } catch (_) {}
 }
 
 export async function shutdownTracing() {

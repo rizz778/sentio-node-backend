@@ -1,4 +1,5 @@
-import { initTracing, shutdownTracing } from './tracing.js';
+import { initTracing, shutdownTracing, recordReadinessTelemetry } from './tracing.js';
+import { observabilityConfig } from './config/observability.js';
 import express from 'express';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
@@ -11,7 +12,7 @@ import authRouter from './routes/authRouter.js';
 import chatRouter from './routes/chatRouter.js';
 import profileRouter from './routes/profileRouter.js';
 import episodeRouter from './routes/episodeRouter.js';
-import { createHealthRouter } from './routes/healthRouter.js';
+import { createHealthRouter, createReadinessEvaluator } from './routes/healthRouter.js';
 
 // Load environment variables and initialize global OpenTelemetry before app wiring
 dotenv.config();
@@ -35,8 +36,13 @@ app.use(express.urlencoded({ extended: true }));
 
 let isDraining = false;
 
+const evaluateReadiness = createReadinessEvaluator({
+  isDraining: () => isDraining,
+  onEvaluated: recordReadinessTelemetry,
+});
+
 // Liveness (/health) & Deep Dependency Readiness (/ready)
-app.use('/', createHealthRouter({ isDraining: () => isDraining }));
+app.use('/', createHealthRouter({ evaluateReadiness }));
 
 app.get('/', (req, res) => {
   res.status(200).json({
@@ -64,8 +70,24 @@ mongoose.connection.once('open', () => {
   console.log('[MongoDB] Connected successfully');
 });
 
+// Periodically publish Node dependency & readiness gauges to OpenTelemetry / Grafana
+const readinessIntervalMs = Math.max(5000, observabilityConfig.metricExportIntervalMs || 15000);
+evaluateReadiness({ fresh: true }).catch(() => {});
+const readinessMonitorTimer = setInterval(() => {
+  evaluateReadiness({ fresh: true }).catch(() => {});
+}, readinessIntervalMs);
+if (readinessMonitorTimer.unref) {
+  readinessMonitorTimer.unref();
+}
+
 const gracefulShutdown = async () => {
   isDraining = true;
+  clearInterval(readinessMonitorTimer);
+  recordReadinessTelemetry({
+    service: observabilityConfig.serviceName,
+    status: 'draining',
+    checks: {},
+  });
   server.close(async () => {
     await shutdownTracing();
     process.exit(0);
